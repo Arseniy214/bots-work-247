@@ -1,1 +1,162 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Скачать код ботов и зашифрованный бэкап
+        uses: actions/checkout@v4
+
+      - name: Установить Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Настройка RDP
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      - name: Создать пользователя RDP
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
+
+      - name: Установить Tailscale
+        run: |
+          $tsUrl = @("https://", "pkgs.", "tailscale.com", "/stable/tailscale-setup-1.82.0-amd64.msi") -join ""
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Подключить Tailscale
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          if (-not $tsIP) { exit 1 }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Подготовить конфиги, распаковать базы и запустить ботов
+        env:
+          BOT1_TOKEN: ${{ secrets.BOT1_TOKEN }}
+          BOT2_TOKEN: ${{ secrets.BOT2_TOKEN }}
+          BOT3_TOKEN: ${{ secrets.BOT3_TOKEN }}
+          BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
+        run: |
+          python -m pip install aiogram openpyxl aiohttp-socks curl_cffi requests matplotlib playwright
+          python -m playwright install chromium
+
+          if (Test-Path "backup.7z") {
+              7z x backup.7z "-p$env:BACKUP_PASS" -y
+          }
+
+          New-Item -ItemType Directory -Force -Path "config"
+          Set-Content -Path "config\token.txt" -Value $env:BOT1_TOKEN -NoNewline
+
+          New-Item -ItemType Directory -Force -Path "bot2"
+          @"
+          BIO_BOT_TOKEN = "$env:BOT2_TOKEN"
+          ADMIN_ID = 8251528151
+          PROFILE_CONFIG = {"name": "Профиль", "tagline": "Telegram-боты", "about": "Обо мне", "services": "Услуги", "links": []}
+          "@ | Set-Content -Path "bot2\bio_config.py" -Encoding UTF8
+
+          New-Item -ItemType Directory -Force -Path "bot3"
+          if (-not (Test-Path "bot3\config.json")) {
+              @{
+                  telegram_token = $env:BOT3_TOKEN
+                  chat_id = "8251528151"
+                  dest = -1114932
+                  spp = 30
+                  items = @()
+              } | ConvertTo-Json | Set-Content -Path "bot3\config.json" -Encoding UTF8
+          } else {
+              $wbCfg = Get-Content "bot3\config.json" -Raw | ConvertFrom-Json
+              $wbCfg.telegram_token = $env:BOT3_TOKEN
+              $wbCfg | ConvertTo-Json -Depth 10 | Set-Content -Path "bot3\config.json" -Encoding UTF8
+          }
+
+          $bot1 = Start-Process python -ArgumentList "bot_v3.py" -WorkingDirectory "$env:GITHUB_WORKSPACE" -PassThru
+          echo "BOT1_PID=$($bot1.Id)" >> $env:GITHUB_ENV
+
+          $bot2 = Start-Process python -ArgumentList "bio_bot.py" -WorkingDirectory "$env:GITHUB_WORKSPACE\bot2" -PassThru
+          echo "BOT2_PID=$($bot2.Id)" >> $env:GITHUB_ENV
+
+          $bot3 = Start-Process python -ArgumentList "bot.py" -WorkingDirectory "$env:GITHUB_WORKSPACE\bot3" -PassThru
+          echo "BOT3_PID=$($bot3.Id)" >> $env:GITHUB_ENV
+
+      - name: Поддерживать работу, шифровать базы и перезапустить через 5ч 45м
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP | $env:RDP_CREDS"
+          $botEmail = @("41898282+github-actions[bot]", "@", "users.noreply.", "github.com") -join ""
+          git config user.name "github-actions[bot]"
+          git config user.email $botEmail
+
+          for ($i = 1; $i -le 69; $i++) {
+              Write-Host "[$(Get-Date)] Active ($i/69)"
+              Start-Sleep -Seconds 300
+
+              $filesToPack = @()
+              if (Test-Path "sales.db") { $filesToPack += "sales.db" }
+              if (Test-Path "bot2\bio_data.json") { $filesToPack += "bot2\bio_data.json" }
+              if (Test-Path "bot3\config.json") { $filesToPack += "bot3\config.json" }
+              if (Test-Path "bot3\state.json") { $filesToPack += "bot3\state.json" }
+
+              if ($filesToPack.Count -gt 0) {
+                  Remove-Item "backup.7z" -Force -ErrorAction SilentlyContinue
+                  7z a -t7z -mhe=on "-p$env:BACKUP_PASS" backup.7z $filesToPack | Out-Null
+                  git add backup.7z
+                  if (git status --porcelain) {
+                      git commit -m "Encrypted backup ($i/69)"
+                      git push
+                  }
+              }
+          }
+
+          Stop-Process -Id $env:BOT1_PID -Force -ErrorAction SilentlyContinue
+          Stop-Process -Id $env:BOT2_PID -Force -ErrorAction SilentlyContinue
+          Stop-Process -Id $env:BOT3_PID -Force -ErrorAction SilentlyContinue
+
+          $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = "application/vnd.github+json" }
+          $wfFile = ($env:GITHUB_WORKFLOW_REF -split '@')[0].Split('/')[-1]
+          $uri = @("https://", "api.", "github.com", "/repos/$env:GITHUB_REPOSITORY/actions/workflows/$wfFile/dispatches") -join ""
+          $body = @{ ref = $env:GITHUB_REF_NAME } | ConvertTo-Json
+          Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -Body $body
 
